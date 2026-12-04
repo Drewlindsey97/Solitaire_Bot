@@ -58,8 +58,22 @@ SWIPE_JITTER_RADIUS = 15
 # Competitive mode uses fixed timing and exact coordinates. Human mode opts
 # back into randomized duration and coordinate jitter.
 SWIPE_MS_MIN, SWIPE_MS_MAX = 180, 180
-POST_TAP_S = 0.0
-POST_SWIPE_S = 0.0
+# Inter-gesture settle. A swipe/tap shell command returns when the *gesture*
+# finishes, not when the card *animation* does. Within a batch the bot fires up
+# to --moves-per-cycle gestures back-to-back against its local board model with
+# no re-read between them, so if the next gesture lands mid-animation it can hit
+# the wrong target and desync the whole batch from the real board (the solver
+# then plays a correct line against a board that no longer matches the phone).
+# Until ba6396b, per-gesture `adb shell` spawns (~0.2-0.3s each) spaced gestures
+# out incidentally; the persistent-shell dispatch removed that margin, so it is
+# restored explicitly here. Calibrated live on the A21 (2026-12-04): 0.12 won a
+# full game with zero reader cascades/unreliable reads across 56 batches; 0.10
+# stalled a winnable board (a column misread cascaded to "unknown" and hid an
+# exposed King from the solver); 0.20 also won but with a few re-reads. 0.12 is
+# the fastest reliable value. Tune with --gesture-delay; do not go below ~0.12
+# without re-verifying on-device. 0.0 reproduces the regressed desyncing behavior.
+POST_TAP_S = 0.12
+POST_SWIPE_S = 0.12
 HUMAN_PACING = False
 # Retained for --human stealth pacing (see wait_human_delay); unused on the
 # default competitive path.
