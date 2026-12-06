@@ -1044,8 +1044,24 @@ def main():
                         except Exception as exc:
                             stop_shot = None
                             print(f"[Warn] Could not save the final screen: {exc}")
+                        # The score breakdown appears a few seconds after the
+                        # "Well Done!" banner; save that too when it differs.
+                        breakdown_shot = None
+                        if stop_shot is not None and capture_worker is not None:
+                            time.sleep(4.0)
+                            latest = capture_worker.buffer.latest
+                            if latest is not None and latest.image is not None:
+                                breakdown_shot = stop_shot.with_name(
+                                    stop_shot.stem + "_breakdown.png")
+                                try:
+                                    latest.image.save(breakdown_shot)
+                                    print(f"[*] Saved the score screen to {breakdown_shot}")
+                                except Exception as exc:
+                                    breakdown_shot = None
+                                    print(f"[Warn] Could not save the score screen: {exc}")
                         log_event("session_screen_stop", reason=reason,
-                                  screen=str(stop_shot) if stop_shot else None)
+                                  screen=str(stop_shot) if stop_shot else None,
+                                  breakdown=str(breakdown_shot) if breakdown_shot else None)
                         break
                     time.sleep(.15)
                     continue
