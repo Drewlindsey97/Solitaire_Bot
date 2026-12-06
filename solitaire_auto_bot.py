@@ -618,7 +618,7 @@ def parse_args(argv=None):
         "--fast",
         action="store_true",
         help="Use the calibrated competitive profile (currently also the default): "
-             "zero interval, exact coordinates, and fixed 180ms drags.",
+             "zero interval, exact coordinates, and fixed 200ms drags.",
     )
     parser.add_argument(
         "--minicap",
@@ -669,7 +669,7 @@ def parse_args(argv=None):
         type=int,
         default=None,
         help="Fixed swipe duration in milliseconds for the competitive profile. "
-             "Default: 180, verified live with exact coordinates.",
+             "Default: 200, verified live with exact coordinates.",
     )
     parser.add_argument(
         "--calibrate-swipes",
@@ -684,6 +684,16 @@ def parse_args(argv=None):
         help="Comma-separated swipe durations in milliseconds for "
              "--calibrate-swipes. Default: 450,550,650,750.",
     )
+    parser.add_argument(
+        "--no-fast-touch",
+        dest="fast_touch",
+        action="store_false",
+        help="Start Android's `input` tool for every tap/swipe instead of the "
+             "default persistent scrcpy control server (which injects ~55 ms "
+             "sooner on the A21 and falls back to `input` if it fails).",
+    )
+    parser.add_argument("--fast-touch", dest="fast_touch", action="store_true",
+                        help=argparse.SUPPRESS)  # the default; kept for old commands
     parser.add_argument(
         "--gesture-delay",
         type=float,
@@ -779,6 +789,12 @@ def main():
             bridge.enable_minicap(serial=args.minicap_serial)
         except Exception as e:
             print(f"[Warn] minicap stream unavailable ({e}); using screencap.",
+                  file=sys.stderr)
+    if args.fast_touch and args.sim is None and bridge.RUN_MODE in ("PC_ADB", "LOCAL_LADB"):
+        try:
+            bridge.enable_fast_touch()
+        except Exception as e:
+            print(f"[Warn] fast touch unavailable ({e}); using `input`.",
                   file=sys.stderr)
     if args.human:
         # Opt back into the old slow, randomized profile.
@@ -971,7 +987,11 @@ def main():
                           motion_fraction=frame.motion if frame else None,
                           settled=img is not None,
                           wait_seconds=capture_seconds,
-                          frame_age_seconds=time.monotonic()-frame.started if frame else None)
+                          frame_age_seconds=time.monotonic()-frame.started if frame else None,
+                          # [seconds after last input, motion, changed bbox]
+                          # for each unsettled frame: shows what delayed it.
+                          motion_trace=capture_worker.buffer.trace_since(last_input_finished)
+                          if last_input_finished else None)
 
                 if img:
                     frame_sequence = frame.sequence
@@ -1013,7 +1033,19 @@ def main():
                               consecutive=nongameplay_frames)
                     if nongameplay_frames >= 3:
                         print(f"[*] Stopping: {reason}. No further game inputs sent.")
-                        log_event("session_screen_stop", reason=reason)
+                        # Keep the screen we stopped on (usually the results /
+                        # score breakdown) so placement can be diagnosed.
+                        stop_shot = Path("logs") / datetime.now().strftime(
+                            "results_%Y%m%d_%H%M%S.png")
+                        try:
+                            stop_shot.parent.mkdir(exist_ok=True)
+                            img.save(stop_shot)
+                            print(f"[*] Saved the final screen to {stop_shot}")
+                        except Exception as exc:
+                            stop_shot = None
+                            print(f"[Warn] Could not save the final screen: {exc}")
+                        log_event("session_screen_stop", reason=reason,
+                                  screen=str(stop_shot) if stop_shot else None)
                         break
                     time.sleep(.15)
                     continue

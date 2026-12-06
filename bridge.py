@@ -57,7 +57,11 @@ SWIPE_JITTER_RADIUS = 15
 #    stealth runs (see --human).
 # Competitive mode uses fixed timing and exact coordinates. Human mode opts
 # back into randomized duration and coordinate jitter.
-SWIPE_MS_MIN, SWIPE_MS_MAX = 180, 180
+# 200 ms (2026-12-06): 180 ms occasionally registered as a flick on the A21
+# (two "Board unchanged" retries in one live game); four games at 200 ms had
+# zero failed moves. A failed move costs a full extra read (~1 s), the extra
+# 20 ms per swipe ~0.8 s per game.
+SWIPE_MS_MIN, SWIPE_MS_MAX = 200, 200
 # Inter-gesture settle. A swipe/tap shell command returns when the *gesture*
 # finishes, not when the card *animation* does. Within a batch the bot fires up
 # to --moves-per-cycle gestures back-to-back against its local board model with
@@ -203,6 +207,61 @@ def _minicap_frame():
         return None
 
 atexit.register(disable_minicap)
+
+# ---------------------------------------------------------------------------
+# Fast touch input (persistent scrcpy control server, see scrcpy_touch.py)
+#
+# `input swipe` starts a Java tool per gesture (~55 ms on the A21) BEFORE the
+# finger goes down. The scrcpy server injects within a few ms instead. That
+# start-up time used to sit between consecutive gestures of a batch, and the
+# 0.12 s POST_*_S pause was calibrated with it included, so within a batch
+# the same spacing is kept (FAST_TOUCH_SPACING_S). The saving is the first
+# gesture after each board read, which no longer waits for the Java start-up.
+# ---------------------------------------------------------------------------
+FAST_TOUCH_SPACING_S = 0.055
+_fast_touch = None             # active scrcpy_touch.ScrcpyTouch, or None
+_next_gesture_not_before = 0.0
+
+def enable_fast_touch(serial=None):
+    """Start the scrcpy control server. Raises on failure (caller falls back)."""
+    global _fast_touch
+    if _fast_touch is not None:
+        return _fast_touch
+    import scrcpy_touch
+    prefix = ["adb", "-s", serial] if serial else _adb_prefix()
+    _fast_touch = scrcpy_touch.ScrcpyTouch(adb_prefix=prefix).start()
+    print("[*] Fast touch input enabled (scrcpy control server).")
+    return _fast_touch
+
+def disable_fast_touch():
+    global _fast_touch
+    if _fast_touch is not None:
+        _fast_touch.stop()
+        _fast_touch = None
+
+def fast_touch_active():
+    return _fast_touch is not None and _fast_touch.is_alive()
+
+def _fast_gesture(kind, *args):
+    """Run a gesture through scrcpy; False means the caller must use `input`."""
+    global _next_gesture_not_before
+    if _fast_touch is None:
+        return False
+    wait = _next_gesture_not_before - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        getattr(_fast_touch, kind)(*args)
+    except Exception as e:
+        print(f"[Warn] Fast touch failed ({e}); falling back to `input`.",
+              file=sys.stderr)
+        disable_fast_touch()
+        return False
+    post = POST_TAP_S if kind == "tap" else POST_SWIPE_S
+    _next_gesture_not_before = time.monotonic() + post + FAST_TOUCH_SPACING_S
+    return True
+
+atexit.register(disable_fast_touch)
 
 _persistent_shell_proc = None
 _persistent_shell_lock = threading.Lock()
@@ -431,9 +490,12 @@ def tap(x, y):
     elif RUN_MODE == "INTENT_ONLY":
         trigger_tasker_autoinput("AutoInputTap", {"x": target_x, "y": target_y, "duration": hold_duration_ms})
     else:
-        print(f"Tap at ({target_x}, {target_y}) via shell ({RUN_MODE}) for {hold_duration_ms}ms")
-        # In Android shell, executing a short swipe on the same coordinate acts as a tap with custom duration
-        run_shell_input(f"input swipe {target_x} {target_y} {target_x} {target_y} {hold_duration_ms}")
+        if _fast_gesture("tap", target_x, target_y, hold_duration_ms):
+            print(f"Tap at ({target_x}, {target_y}) via fast touch for {hold_duration_ms}ms")
+        else:
+            print(f"Tap at ({target_x}, {target_y}) via shell ({RUN_MODE}) for {hold_duration_ms}ms")
+            # In Android shell, executing a short swipe on the same coordinate acts as a tap with custom duration
+            run_shell_input(f"input swipe {target_x} {target_y} {target_x} {target_y} {hold_duration_ms}")
 
     # No blind pause on the competitive path: a foundation tap flies to an
     # independent pile and the next cycle re-reads the real board. The old
@@ -477,8 +539,11 @@ def swipe(x1, y1, x2, y2, duration_ms=None, jitter=None):
     elif RUN_MODE == "INTENT_ONLY":
         trigger_tasker_autoinput("AutoInputSwipe", {"x1": jx1, "y1": jy1, "x2": jx2, "y2": jy2, "duration": duration_ms})
     else:
-        print(f"Swipe from ({jx1}, {jy1}) to ({jx2}, {jy2}) via shell ({RUN_MODE}) over {duration_ms}ms")
-        run_shell_input(f"input swipe {jx1} {jy1} {jx2} {jy2} {duration_ms}")
+        if _fast_gesture("swipe", jx1, jy1, jx2, jy2, duration_ms):
+            print(f"Swipe from ({jx1}, {jy1}) to ({jx2}, {jy2}) via fast touch over {duration_ms}ms")
+        else:
+            print(f"Swipe from ({jx1}, {jy1}) to ({jx2}, {jy2}) via shell ({RUN_MODE}) over {duration_ms}ms")
+            run_shell_input(f"input swipe {jx1} {jy1} {jx2} {jy2} {duration_ms}")
 
     # The drag has physically completed by the time input swipe returns.
     # Competitive default adds no settle; dial POST_SWIPE_S up (--gesture-delay)

@@ -149,3 +149,22 @@ def test_video_shutdown_stops_decoder_and_prevents_restart():
     source.close()
     assert source._terminate.call_count == 2
     assert source() is None
+
+
+def test_motion_box_locates_changed_region_and_trace_records_it():
+    from PIL import Image
+    from frame_capture import motion_box
+    a = Image.new("RGB", (720, 1600), (0, 90, 0))
+    b = a.copy()
+    b.paste((255, 255, 255), (400, 600, 480, 700))
+    x0, y0, x1, y1 = motion_box(a, b)
+    assert 396 <= x0 <= 400 and 476 <= x1 <= 483
+    assert 596 <= y0 <= 600 and 696 <= y1 <= 703
+    assert motion_box(a, a.copy()) is None
+
+    buffer = FrameBuffer()
+    buffer.publish(a, 1.0, 1.0)
+    buffer.publish(b, 2.0, 2.0)
+    trace = buffer.trace_since(1.5)
+    assert len(trace) == 1 and trace[0][2] == (x0, y0, x1, y1)
+    assert buffer.trace_since(3.0) == []

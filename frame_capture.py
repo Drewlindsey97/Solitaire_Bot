@@ -1,4 +1,5 @@
 """Capture fresh board frames continuously and check stability before reading."""
+import collections
 import numpy as np
 import threading
 import time
@@ -21,6 +22,22 @@ def board_motion_fraction(previous, current):
         return 1.0
     changed = np.max(np.abs(after - before), axis=2) > 24
     return float(changed.mean())
+
+
+def motion_box(previous, current):
+    """Bounding box (x0, y0, x1, y1, full-res px) of the board-area pixels that
+    changed between two frames, or None. Diagnostics only: shows WHAT keeps a
+    frame from settling (a flying card vs. a cosmetic effect)."""
+    if previous.size != current.size:
+        return None
+    before = np.asarray(previous.convert("RGB"))[300:1400:4, ::4].astype(np.int16)
+    after = np.asarray(current.convert("RGB"))[300:1400:4, ::4].astype(np.int16)
+    changed = np.max(np.abs(after - before), axis=2) > 24
+    ys, xs = np.nonzero(changed)
+    if ys.size == 0:
+        return None
+    return (int(xs.min()) * 4, 300 + int(ys.min()) * 4,
+            int(xs.max()) * 4 + 3, 300 + int(ys.max()) * 4 + 3)
 
 
 def capture_settled_frame(capture, max_captures=4, tolerance=0.0005):
@@ -66,6 +83,8 @@ class FrameBuffer:
         self.latest = None
         self.sequence = 0
         self.closed = False
+        # Recent unsettled frames: (completed, motion, changed-pixel bbox).
+        self.trace = collections.deque(maxlen=120)
 
     def publish(self, image, started, completed):
         with self.condition:
@@ -79,6 +98,9 @@ class FrameBuffer:
                 elif previous is not None:
                     motion = board_motion_fraction(previous.image, image)
                     settled = motion <= self.tolerance
+                    if not settled:
+                        self.trace.append((completed, round(motion, 5),
+                                           motion_box(previous.image, image)))
             self.latest = (Frame(image, self.sequence, started, completed,
                                  motion, settled) if image is not None else None)
             self.condition.notify_all()
@@ -99,6 +121,11 @@ class FrameBuffer:
                     return None
                 self.condition.wait(remaining)
         return None
+
+    def trace_since(self, since):
+        """Unsettled-frame trace recorded at or after `since` (monotonic)."""
+        with self.condition:
+            return [(round(t - since, 3), m, box) for t, m, box in self.trace if t >= since]
 
     def close(self):
         with self.condition:
