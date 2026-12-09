@@ -43,6 +43,20 @@ def test_memory_reader_matches_lossless_saved_pixels():
         assert read_board_image(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)) == read_board(str(path))
 
 
+def test_binary_cache_matches_uncached_under_lsb_noise():
+    import board_reader_lib as brl
+    img = cv2.imread(str(ROOT / "tests/fixtures/clubs-queen-read-as-spades.png"))
+    rng = np.random.default_rng(7)
+    noisy = np.clip(img.astype(np.int16) + rng.integers(-2, 3, img.shape), 0, 255).astype(np.uint8)
+
+    brl._PATCH_CACHE._entries.clear()
+    brl.read_board_image(img)
+    cached_noisy = brl.read_board_image(noisy)
+    brl._PATCH_CACHE._entries.clear()
+    cold_noisy = brl.read_board_image(noisy)
+    assert cached_noisy == cold_noisy
+
+
 def test_live_stall_frame_reads_correctly():
     # 2026-10-10 live stop: QC was read as QS (duplicating the real QS),
     # the bottom 3S of an 11-card column as 8C, and the 3H foundation as 2H.

@@ -49,6 +49,55 @@ def card_is_resolved(card):
     )
 
 
+SUITS_BY_COLOR = {"RED": ("D", "H"), "BLACK": ("C", "S")}
+# Covered-card rank reads are only used for card counting at or above this
+# template score. Hand-labelled fan crops: every correct read scored >= 0.84;
+# the one known misread (a red 2 read as 3 before 2/A corner templates
+# existed, tests/fixtures/misread-heart-ace.png) scored 0.77.
+COVERED_RANK_MIN_SCORE = 0.82
+# Switch for A/B testing live (solitaire_auto_bot --no-waste-counting).
+COUNT_COVERED_WASTE = True
+
+
+def resolve_covered_waste(raw_waste, cols, waste, found, issues):
+    """Card counting for half-hidden waste cards.
+
+    A covered fan card shows its rank and ink colour but not its suit, so it
+    is one of two cards (a red 6 is 6D or 6H). If the other candidate is
+    provably somewhere else RIGHT NOW - face up in a column, elsewhere in the
+    waste, or already on its foundation - the covered card is the remaining
+    one. Only current locations count: a card merely seen earlier (e.g. on a
+    previous stock pass) may be this very card, so it never eliminates.
+    Resolves more cards as the game goes on and more of the deck is visible.
+    Mutates `waste` in place; leaves UNKNOWN whenever the answer isn't unique.
+    """
+    located = {card for pile in list(cols) + [waste]
+               for card in pile if card != UNKNOWN}
+
+    def accounted_for(card):
+        rank, suit = card
+        return card in located or found.get(suit, -1) >= rank_val(rank)
+
+    for row, raw in enumerate(raw_waste):
+        if row >= len(waste) or waste[row] != UNKNOWN:
+            continue
+        if not raw or not raw.get("covered"):
+            continue
+        rank, color = raw.get("rank"), raw.get("glyph_color")
+        if rank not in RANK_ORDER or color not in SUITS_BY_COLOR:
+            continue
+        if raw.get("rank_score", 0.0) < COVERED_RANK_MIN_SCORE:
+            continue
+        options = [(rank, s) for s in SUITS_BY_COLOR[color]
+                   if not accounted_for((rank, s))]
+        if len(options) == 1:
+            waste[row] = options[0]
+            located.add(options[0])
+        # Zero or two options: stay UNKNOWN, exactly as before. (Zero means
+        # some other read is wrong; the existing checks own that, and adding
+        # an issue here would needlessly discard stock history.)
+
+
 def build_solver_state(board, stock_total=24):
     """Convert a read_board() dict into solver inputs plus a trust report.
 
@@ -232,19 +281,25 @@ def build_solver_state(board, stock_total=24):
                 waste[row] = UNKNOWN
     truncated_columns.sort()
 
+    if COUNT_COVERED_WASTE:
+        resolve_covered_waste(board.get("waste", []), cols, waste, found, issues)
+
     # Every real card is in exactly one of: a column (revealed or face-down),
     # the waste, a foundation, or undrawn stock - so stock is the remainder.
     # Self-correcting each cycle, but only as good as the reads above:
     # anything wrongly dropped from cols/waste/found is misattributed to
     # stock, hence the bounds check.
-    stock_remaining = 52 - sum(len(c) for c in cols) - len(waste) \
+    raw_stock_remaining = 52 - sum(len(c) for c in cols) - len(waste) \
         - sum(v + 1 for v in found.values())
-    if stock_remaining < 0 or stock_remaining > stock_total:
+    stock_impossible = raw_stock_remaining < 0 or raw_stock_remaining > stock_total
+    if stock_impossible:
         issues.append(
-            f"impossible stock_remaining={stock_remaining} "
+            f"impossible stock_remaining={raw_stock_remaining} "
             f"(valid range 0-{stock_total}); some read above is wrong"
         )
-        stock_remaining = max(0, min(stock_total, stock_remaining))
+        stock_remaining = max(0, min(stock_total, raw_stock_remaining))
+    else:
+        stock_remaining = raw_stock_remaining
 
     return {
         "cols": cols,
@@ -252,6 +307,8 @@ def build_solver_state(board, stock_total=24):
         "found": found,
         "foundation_reads": foundation_reads,
         "stock_remaining": stock_remaining,
+        "raw_stock_remaining": raw_stock_remaining,
+        "stock_impossible": stock_impossible,
         "truncated_columns": truncated_columns,
         "issues": issues,
     }

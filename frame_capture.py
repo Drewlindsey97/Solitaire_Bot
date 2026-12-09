@@ -11,33 +11,35 @@ from dataclasses import dataclass
 from PIL import Image
 
 
-def board_motion_fraction(previous, current):
+def _board_motion_stats(previous, current):
+    """Compute (motion_fraction, changed_bbox) for the board region in one pass."""
     if previous.size != current.size:
-        return 1.0
+        return 1.0, None
     # Exclude the changing timer, score, and bottom controls. Retain the
     # foundations, stock/waste, tableau, and overlays over those regions.
     before = np.asarray(previous.convert("RGB"))[300:1400:4, ::4].astype(np.int16)
     after = np.asarray(current.convert("RGB"))[300:1400:4, ::4].astype(np.int16)
     if before.size == 0:
-        return 1.0
+        return 1.0, None
     changed = np.max(np.abs(after - before), axis=2) > 24
-    return float(changed.mean())
+    fraction = float(changed.mean())
+    ys, xs = np.nonzero(changed)
+    if ys.size == 0:
+        return fraction, None
+    box = (int(xs.min()) * 4, 300 + int(ys.min()) * 4,
+           int(xs.max()) * 4 + 3, 300 + int(ys.max()) * 4 + 3)
+    return fraction, box
+
+
+def board_motion_fraction(previous, current):
+    return _board_motion_stats(previous, current)[0]
 
 
 def motion_box(previous, current):
     """Bounding box (x0, y0, x1, y1, full-res px) of the board-area pixels that
     changed between two frames, or None. Diagnostics only: shows WHAT keeps a
     frame from settling (a flying card vs. a cosmetic effect)."""
-    if previous.size != current.size:
-        return None
-    before = np.asarray(previous.convert("RGB"))[300:1400:4, ::4].astype(np.int16)
-    after = np.asarray(current.convert("RGB"))[300:1400:4, ::4].astype(np.int16)
-    changed = np.max(np.abs(after - before), axis=2) > 24
-    ys, xs = np.nonzero(changed)
-    if ys.size == 0:
-        return None
-    return (int(xs.min()) * 4, 300 + int(ys.min()) * 4,
-            int(xs.max()) * 4 + 3, 300 + int(ys.max()) * 4 + 3)
+    return _board_motion_stats(previous, current)[1]
 
 
 def capture_settled_frame(capture, max_captures=4, tolerance=0.0005):
@@ -72,37 +74,62 @@ class Frame:
     completed: float
     motion: float | None
     settled: bool
+    box: tuple[int, int, int, int] | None = None
 
 
 class FrameBuffer:
     """Keep only the newest frame; an older stable frame is never a fallback."""
 
-    def __init__(self, tolerance=0.0005):
+    def __init__(self, tolerance=0.0005, popup_delay_s=None, popup_tolerance=0.0,
+                 popup_max_box=None, sparkle_bounds=None):
         self.tolerance = tolerance
+        self.popup_delay_s = popup_delay_s
+        self.popup_tolerance = popup_tolerance
+        self.popup_max_box = popup_max_box
+        self.sparkle_bounds = sparkle_bounds
         self.condition = threading.Condition()
         self.latest = None
         self.sequence = 0
         self.closed = False
         # Recent unsettled frames: (completed, motion, changed-pixel bbox).
-        self.trace = collections.deque(maxlen=120)
+        self.trace = collections.deque(maxlen=300)
+
+    def _is_cosmetic_tail(self, frame, not_before):
+        """After popup_delay_s, skip localized score popups and foundation sparkles."""
+        if (self.popup_delay_s is None or frame.motion is None
+                or frame.started < not_before + self.popup_delay_s):
+            return False
+        box = frame.box
+        if box is None:
+            return False
+        if (self.popup_tolerance > self.tolerance and frame.motion <= self.popup_tolerance
+                and self.popup_max_box is not None):
+            max_w, max_h = self.popup_max_box
+            if (box[2] - box[0]) <= max_w and (box[3] - box[1]) <= max_h:
+                return True
+        if self.sparkle_bounds is not None:
+            max_x1, max_y1, max_motion = self.sparkle_bounds
+            if box[2] <= max_x1 and box[3] <= max_y1 and frame.motion <= max_motion:
+                return True
+        return False
 
     def publish(self, image, started, completed):
         with self.condition:
             self.sequence += 1
             previous = self.latest
             motion = None
+            box = None
             settled = False
             if image is not None:
                 if image.size != (720, 1600):
                     settled = True  # Existing resolution guard handles this.
                 elif previous is not None:
-                    motion = board_motion_fraction(previous.image, image)
+                    motion, box = _board_motion_stats(previous.image, image)
                     settled = motion <= self.tolerance
                     if not settled:
-                        self.trace.append((completed, round(motion, 5),
-                                           motion_box(previous.image, image)))
+                        self.trace.append((completed, round(motion, 5), box))
             self.latest = (Frame(image, self.sequence, started, completed,
-                                 motion, settled) if image is not None else None)
+                                 motion, settled, box=box) if image is not None else None)
             self.condition.notify_all()
 
     def wait(self, *, not_before=0.0, after_sequence=0, timeout=4.0, max_age=0.5):
@@ -111,7 +138,8 @@ class FrameBuffer:
             while not self.closed:
                 now = time.monotonic()
                 frame = self.latest
-                if (frame is not None and frame.settled
+                if (frame is not None
+                        and (frame.settled or self._is_cosmetic_tail(frame, not_before))
                         and frame.sequence > after_sequence
                         and frame.started >= not_before
                         and now - frame.completed <= max_age):
@@ -136,9 +164,16 @@ class FrameBuffer:
 class BackgroundCapture:
     """Capture while OCR, planning, and gestures run; never queue old frames."""
 
-    def __init__(self, capture):
+    def __init__(self, capture, tolerance=0.0005, popup_delay_s=None,
+                 popup_tolerance=0.0, popup_max_box=None, sparkle_bounds=None):
         self.capture = capture
-        self.buffer = FrameBuffer()
+        self.buffer = FrameBuffer(
+            tolerance=tolerance,
+            popup_delay_s=popup_delay_s,
+            popup_tolerance=popup_tolerance,
+            popup_max_box=popup_max_box,
+            sparkle_bounds=sparkle_bounds,
+        )
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, name="board-capture", daemon=True)
         self.error = None
@@ -257,8 +292,10 @@ class VideoScreenrecordCapture(ScreenrecordCapture):
     # 250ms for encoding/transport/decoding before accepting a post-input frame.
     pipeline_margin = 0.25
 
-    def __init__(self, adb_prefix):
+    def __init__(self, adb_prefix, pipeline_margin=None):
         super().__init__(adb_prefix)
+        if pipeline_margin is not None:
+            self.pipeline_margin = float(pipeline_margin)
         self.command = list(adb_prefix) + [
             "exec-out", "screenrecord", "--output-format=h264",
             "--bit-rate", "20M", "--size", "720x1600", "-",

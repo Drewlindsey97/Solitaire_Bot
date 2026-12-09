@@ -1,7 +1,10 @@
 import cv2
 import glob
 import os
+from collections import OrderedDict
 import numpy as np
+
+from game_profiles import P as _P, NAME as GAME_PROFILE
 
 # Vertical distance between stacked face-up cards. The current game on the
 # Galaxy A21 spaces cards 48 px apart; older recordings in Gameplay/ fit
@@ -9,43 +12,44 @@ import numpy as np
 # an 11-card column landed 20 px low - live on 2026-10-10 the bottom 3S was
 # read from its centre "3" as 8C. column_step() picks, per column, the
 # spacing whose whole number of cards best fits the measured height.
-STEP = 48
-STEP_CANDIDATES = (48, 50)
+STEP = _P["step"]
+STEP_CANDIDATES = tuple(_P["step_candidates"])
+CARD_H = _P["card_h"]
 
 
 def column_step(revealed_span):
     best, best_err = STEP, None
     for step in STEP_CANDIDATES:
-        rows = (revealed_span - 135) / step
+        rows = (revealed_span - CARD_H) / step
         if rows < 1.5:  # too short to tell; drift is negligible anyway
             return STEP
         err = abs(rows - round(rows))
         if best_err is None or err < best_err - 1e-9:
             best, best_err = step, err
     return best
-RANK_W, RANK_H = 45, 45
+RANK_X_OFF, RANK_Y_OFF, RANK_W, RANK_H = _P["rank_box"]
 # The suit pip sits beside the rank digit in the same top corner index, not
 # below it: mirror the rank patch's box onto the right half of the card.
 # (The old offset (5, 42, 35, 22) undershot into rank-glyph tail pixels
 # instead of the actual suit icon - see suit-detection investigation notes.)
-SUIT_X_OFF, SUIT_Y_OFF = 45, 0
-SUIT_W, SUIT_H = 45, 45
+SUIT_X_OFF, SUIT_Y_OFF, SUIT_W, SUIT_H = _P["suit_box"]
+LAST_X_OFF, LAST_Y_OFF, LAST_W, LAST_H = _P["last_card_box"]
 PAD = 15
-HIDDEN_CARD_H = 30
+HIDDEN_CARD_H = _P["hidden_card_h"]
 TOP_RESIDUAL_TOLERANCE = 5
 
 # fixed x-start positions for each tableau column (UI layout doesn't move)
-TABLEAU_X = [10, 111, 212, 313, 414, 512, 611]
-TABLEAU_Y_TOP = 507
-COL_WIDTH = 95
+TABLEAU_X = list(_P["tableau_x"])
+TABLEAU_Y_TOP = _P["tableau_y_top"]
+COL_WIDTH = _P["col_width"]
 
 # Confirmed live against the real device: the 4 boxes at this position are
 # the foundation piles (dragging an out-of-sequence card there is rejected,
 # and an exposed Ace has been observed auto-completing into one of these
 # boxes) - not free cells. The game has no free cells at all.
-FOUNDATION_X = [10, 110, 210, 310]
-SLOT_Y = 303
-SLOT_W, SLOT_H = 95, 90
+FOUNDATION_X = list(_P["foundation_x"])
+SLOT_Y = _P["slot_y"]
+SLOT_W, SLOT_H = _P["slot_w"], _P["slot_h"]
 
 # The waste pile (draw-3 stock reveal) renders fanned/overlapping in this
 # UI - only the frontmost card shows in full, cards behind it show just a
@@ -55,7 +59,7 @@ SLOT_W, SLOT_H = 95, 90
 # foundation slot 4's right edge (310 + SLOT_W = 405) so foundation content
 # already handled by read_slot() below can't bleed in and get mistaken for
 # a waste card.
-WASTE_SCAN_X0, WASTE_SCAN_X1 = 410, 650
+WASTE_SCAN_X0, WASTE_SCAN_X1 = _P["waste_scan_x"]
 WASTE_PEAK_THRESHOLD = 0.65
 
 # A card's landing/score-popup animation can briefly obscure a foundation
@@ -79,7 +83,7 @@ STOCK_TOTAL = 24
 # Confirmed live: tapping this position both draws the next 3 cards and,
 # once the stock is exhausted, triggers the redeal - same physical button,
 # the game itself decides which behavior applies.
-STOCK_TAP_X, STOCK_TAP_Y = 662, 368
+STOCK_TAP_X, STOCK_TAP_Y = _P["stock_tap"]
 
 from pathlib import Path
 
@@ -87,7 +91,7 @@ def load_templates(folder):
     # Resolve folder relative to this module file so imports from other
     # working directories still find the packaged template images.
     base = Path(__file__).parent
-    search_dir = base / folder
+    search_dir = base / _P["template_dir"] / folder
     t = {}
     if not search_dir.exists():
         # graceful: return empty dict and let callers handle missing templates
@@ -116,12 +120,58 @@ def _mask_suit_pip(binary):
     matcher.
     """
     out = binary.copy()
-    out[0:SUIT_Y_OFF + SUIT_H, SUIT_X_OFF:SUIT_X_OFF + SUIT_W] = 0
+    out[SUIT_Y_OFF:SUIT_Y_OFF + SUIT_H, SUIT_X_OFF:SUIT_X_OFF + SUIT_W] = 0
     return out
 
 
 TEMPLATES_LAST_RANK_ONLY = {name: _mask_suit_pip(t) for name, t in TEMPLATES_LAST.items()}
 SUIT_TEMPLATES = load_templates("suit_templates")
+
+
+class _ExactPatchCache:
+    """Small, collision-safe cache for recognition of unchanged image patches.
+
+    The capture loop deliberately waits for a settled frame, but most cards do
+    not move between two reads.  Template matching the same pixels again is
+    pure cost.  The cache stores a byte-for-byte snapshot and checks it on a
+    hit, rather than trusting a lossy image hash.  Thus a changed card, an
+    animation, and even a theoretical hash collision always fall through to
+    the original recognition code.
+
+    It is intentionally bounded: this is a latency optimization, not another
+    source of unbounded session state.
+    """
+
+    def __init__(self, capacity=512):
+        self.capacity = capacity
+        self._entries = OrderedDict()
+
+    def get_or_compute(self, kind, patch, compute):
+        # Cropped OpenCV views are often non-contiguous.  tobytes() both gives
+        # a stable representation and lets the equality check be exact.
+        pixels = patch.tobytes()
+        key = (kind, patch.shape, hash(pixels), len(pixels))
+        entries = self._entries.get(key)
+        if entries is not None:
+            for saved_pixels, value in entries:
+                if saved_pixels == pixels:
+                    self._entries.move_to_end(key)
+                    return value
+
+        value = compute()
+        if entries is None:
+            entries = []
+            self._entries[key] = entries
+        entries.append((pixels, value))
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
+        return value
+
+
+# Cache only pixel-identical OCR inputs.  Recognition remains fail-closed and
+# uses the same matcher on every cache miss.
+_PATCH_CACHE = _ExactPatchCache()
 
 # Red-ink gate: red hue (OpenCV hue wraps at 180 - this game's red ink is
 # crimson at h~168, so the upper band must reach down to 150) AND heavily
@@ -175,9 +225,13 @@ def classify_suit_color(patch):
                 (color == "BLACK" and ink_frac <= AMBIG_INK_FRAC_LO)
     return color, confident
 
-def match_rank(patch, template_set, mask_suit=False):
+def _binarize(patch):
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    return binary
+
+
+def _match_rank_binary(binary, template_set, mask_suit=False):
     if mask_suit:
         binary = _mask_suit_pip(binary)
     padded = cv2.copyMakeBorder(binary, PAD, PAD, PAD, PAD, cv2.BORDER_CONSTANT, value=0)
@@ -196,6 +250,10 @@ def match_rank(patch, template_set, mask_suit=False):
     # "2"): collapse the winning variant back to its base name.
     # match_suit's own collapse then becomes a no-op, which is fine.
     return best_name.split("_")[0], best_score
+
+
+def match_rank(patch, template_set, mask_suit=False):
+    return _match_rank_binary(_binarize(patch), template_set, mask_suit=mask_suit)
 
 # Suit templates (S/H/D/C) are matched with the exact same shape-matching
 # approach as rank templates - match_rank() is generic over its template
@@ -227,10 +285,8 @@ PIP_MIN_SIDE, PIP_MAX_SIDE = 20, 34
 PIP_MIN_AREA, PIP_MAX_AREA = 300, 650
 
 
-def black_pip_suit(patch):
-    """Return "C", "S", or None (no confident shape verdict) for a black pip."""
-    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+def _black_pip_suit_binary(binary):
+    """Return "C", "S", or None from an already-binarized pip image."""
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
@@ -254,7 +310,12 @@ def black_pip_suit(patch):
     return None
 
 
-def match_suit(patch, color, template_set=SUIT_TEMPLATES):
+def black_pip_suit(patch):
+    """Return "C", "S", or None (no confident shape verdict) for a black pip."""
+    return _black_pip_suit_binary(_binarize(patch))
+
+
+def _match_suit_binary(binary, color, template_set=SUIT_TEMPLATES):
     if color not in ("BLACK", "RED"):
         # Fail closed: with no color evidence, matching across all 4
         # templates is exactly the cross-color mismatch the comment above
@@ -265,20 +326,68 @@ def match_suit(patch, color, template_set=SUIT_TEMPLATES):
     narrowed = {
         name: tmpl for name, tmpl in template_set.items() if name.split("_")[0] in candidates
     }
-    name, score = match_rank(patch, narrowed)
+    name, score = _match_rank_binary(binary, narrowed)
     suit = name.split("_")[0]
     if color == "BLACK":
-        shape_suit = black_pip_suit(patch)
+        shape_suit = _black_pip_suit_binary(binary)
         if shape_suit is not None and shape_suit != suit:
             # Trust the shape; report the best template score for that suit
             # so downstream confidence still reflects a real match.
-            _, score = match_rank(patch, {
+            _, score = _match_rank_binary(binary, {
                 n: t for n, t in narrowed.items() if n.split("_")[0] == shape_suit
             })
             suit = shape_suit
     return suit, score
 
+
+def match_suit(patch, color, template_set=SUIT_TEMPLATES):
+    if color not in ("BLACK", "RED"):
+        return "?", 0.0
+    return _match_suit_binary(_binarize(patch), color, template_set=template_set)
+
+
+def _cached_rank(patch, template_set, kind, mask_suit=False):
+    """Run rank recognition, reusing a result for identical binarized glyphs."""
+    binary = _binarize(patch)
+    if mask_suit:
+        binary = _mask_suit_pip(binary)
+    return _PATCH_CACHE.get_or_compute(
+        ("rank_bin", kind), binary,
+        lambda: _match_rank_binary(binary, template_set, mask_suit=False),
+    )
+
+
+def _cached_suit(patch, color):
+    """Run color-gated suit recognition with the same exact-binary guard."""
+    if color not in ("BLACK", "RED"):
+        return "?", 0.0
+    binary = _binarize(patch)
+    return _PATCH_CACHE.get_or_compute(
+        ("suit_bin", color), binary,
+        lambda: _match_suit_binary(binary, color),
+    )
+
+
 def detect_waste_slots(img):
+    """Cached wrapper around the full, conservative waste-strip matcher."""
+    # Key on binarized strips so minor H.264 LSB noise on unchanged waste cards
+    # still hits the cache without ever diverging from uncached matching.
+    bin_a = _binarize(img[SLOT_Y:SLOT_Y + RANK_H, WASTE_SCAN_X0:WASTE_SCAN_X1])
+    bin_b = _binarize(img[SLOT_Y:SLOT_Y + LAST_H, WASTE_SCAN_X0:WASTE_SCAN_X1])
+    slots = _PATCH_CACHE.get_or_compute(
+        ("waste_slots_bin",), np.concatenate([bin_a.ravel(), bin_b.ravel()]),
+        lambda: tuple(_detect_waste_slots_from_binaries(bin_a, bin_b)),
+    )
+    return list(slots)
+
+
+def _detect_waste_slots_uncached(img):
+    bin_a = _binarize(img[SLOT_Y:SLOT_Y + RANK_H, WASTE_SCAN_X0:WASTE_SCAN_X1])
+    bin_b = _binarize(img[SLOT_Y:SLOT_Y + LAST_H, WASTE_SCAN_X0:WASTE_SCAN_X1])
+    return _detect_waste_slots_from_binaries(bin_a, bin_b)
+
+
+def _detect_waste_slots_from_binaries(bin_a, bin_b):
     """Dynamically locate each visible waste-pile card's corner rank digit,
     instead of reading a single fixed x-coordinate. Cards behind the
     frontmost one only reveal a sliver of their own corner index, so
@@ -291,10 +400,7 @@ def detect_waste_slots(img):
     to however many of the up-to-3 drawn cards are currently showing
     without needing to know that count in advance.
     """
-    def scan(template_set, h):
-        strip = img[SLOT_Y:SLOT_Y+h, WASTE_SCAN_X0:WASTE_SCAN_X1]
-        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
-        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    def scan(template_set, binary):
         padded = cv2.copyMakeBorder(binary, PAD, PAD, PAD, PAD, cv2.BORDER_CONSTANT, value=0)
         best_score, best_name = None, None
         for name, tmpl in template_set.items():
@@ -313,8 +419,8 @@ def detect_waste_slots(img):
     # TEMPLATES catches piles partially covered by the fan (compact corner
     # index only); TEMPLATES_LAST catches the frontmost, fully-open pile
     # (bigger center digit) - take whichever scores higher at each x.
-    score_a, name_a = scan(TEMPLATES, RANK_H)
-    score_b, name_b = scan(TEMPLATES_LAST, 90)
+    score_a, name_a = scan(TEMPLATES, bin_a)
+    score_b, name_b = scan(TEMPLATES_LAST, bin_b)
     length = min(len(score_a), len(score_b))
     score = np.maximum(score_a[:length], score_b[:length])
     name = np.where(score_a[:length] >= score_b[:length], name_a[:length], name_b[:length])
@@ -392,11 +498,13 @@ def detect_column_height(img, x):
 
 def gameplay_screen_reason(img):
     """Check the calibrated felt gap, which menus/results panels cover."""
-    if img is None or img.shape[:2] != (1600, 720):
-        return "screen dimensions do not match the calibrated 720x1600 layout"
-    gap = img[440:495, 10:710]
+    w, h = _P["screen"]
+    if img is None or img.shape[:2] != (h, w):
+        return f"screen dimensions do not match the calibrated {w}x{h} layout"
+    y0, y1, x0, x1 = _P["felt_gap"]
+    gap = img[y0:y1, x0:x1]
     hsv = cv2.cvtColor(gap, cv2.COLOR_BGR2HSV)
-    felt = ((hsv[..., 0] >= 35) & (hsv[..., 0] <= 95)
+    felt = ((hsv[..., 0] >= _P["felt_hue"][0]) & (hsv[..., 0] <= _P["felt_hue"][1])
             & (hsv[..., 1] >= 70) & (hsv[..., 2] >= 65))
     if float(felt.mean()) < .65:
         return "gameplay is covered by a dialog, results screen, or menu"
@@ -422,7 +530,7 @@ def read_board_image(img):
 
         revealed_span = height - hidden_count * HIDDEN_CARD_H
         step = column_step(revealed_span)
-        num_rows = round((revealed_span - 135) / step) + 1
+        num_rows = round((revealed_span - CARD_H) / step) + 1
         num_rows = max(1, num_rows)
 
         # face-down cards have no readable rank; represent them as unknown
@@ -440,14 +548,16 @@ def read_board_image(img):
             # same relative position, so one crop formula covers both.
             suit_patch = img[y+SUIT_Y_OFF:y+SUIT_Y_OFF+SUIT_H, x+SUIT_X_OFF:x+SUIT_X_OFF+SUIT_W]
             color, color_confident = classify_suit_color(suit_patch)
-            suit, suit_score = match_suit(suit_patch, color)
+            suit, suit_score = _cached_suit(suit_patch, color)
 
             if is_last:
-                rank_patch = img[y:y+90, x:x+95]
-                name, score = match_rank(rank_patch, TEMPLATES_LAST_RANK_ONLY, mask_suit=True)
+                rank_patch = img[y+LAST_Y_OFF:y+LAST_Y_OFF+LAST_H, x+LAST_X_OFF:x+LAST_X_OFF+LAST_W]
+                name, score = _cached_rank(
+                    rank_patch, TEMPLATES_LAST_RANK_ONLY, "last", mask_suit=True,
+                )
             else:
-                rank_patch = img[y:y+RANK_H, x:x+RANK_W]
-                name, score = match_rank(rank_patch, TEMPLATES)
+                rank_patch = img[y+RANK_Y_OFF:y+RANK_Y_OFF+RANK_H, x+RANK_X_OFF:x+RANK_X_OFF+RANK_W]
+                name, score = _cached_rank(rank_patch, TEMPLATES, "stacked")
 
             score = min(score, suit_score)
 
@@ -476,10 +586,10 @@ def read_board_image(img):
         gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
         if gray.std() < 15:
             return None
-        name, score = match_rank(patch, TEMPLATES_LAST_RANK_ONLY, mask_suit=True)
+        name, score = _cached_rank(patch, TEMPLATES_LAST_RANK_ONLY, "slot", mask_suit=True)
         suit_patch = img[SLOT_Y+SUIT_Y_OFF:SLOT_Y+SUIT_Y_OFF+SUIT_H, x+SUIT_X_OFF:x+SUIT_X_OFF+SUIT_W]
         color, color_confident = classify_suit_color(suit_patch)
-        suit, suit_score = match_suit(suit_patch, color)
+        suit, suit_score = _cached_suit(suit_patch, color)
         score = min(score, suit_score)
         # reliable is the producer-side trust verdict every consumer should
         # honor (build_solver_state does): an occupied-looking slot whose
@@ -498,17 +608,28 @@ def read_board_image(img):
     for x, rank, rank_score in detect_waste_slots(img):
         suit_patch = img[SLOT_Y+SUIT_Y_OFF:SLOT_Y+SUIT_Y_OFF+SUIT_H, x+SUIT_X_OFF:x+SUIT_X_OFF+SUIT_W]
         color, color_confident = classify_suit_color(suit_patch)
-        suit, suit_score = match_suit(suit_patch, color)
+        suit, suit_score = _cached_suit(suit_patch, color)
         score = min(rank_score, suit_score)
         if not color_confident:
             score = 0.0
         # keep the source x so callers can find the current playable
         # (frontmost = last = highest x) card's tap/swipe position
-        waste.append({"rank": rank, "suit": suit, "color": color, "score": round(float(score), 2), "x": x})
-    # Covered cards cannot be played and their suit pip is occluded.
-    # Keep their slots for conservation, but never trust a guessed identity.
+        waste.append({"rank": rank, "suit": suit, "color": color, "score": round(float(score), 2),
+                      "rank_score": round(float(rank_score), 2), "x": x})
+    # Covered cards cannot be played and their suit pip is occluded: the
+    # suit crop above lands on the NEXT card in the fan, so its suit (and
+    # colour, ~coin-flip) are never trusted. The corner rank glyph itself is
+    # fully visible, though, and its ink colour is unambiguous (60/60 rank
+    # and colour on the hand-labelled Gameplay fan crops, vs 45/60 colour
+    # from the occluded pip crop). Record rank + glyph colour so
+    # build_solver_state can pin the suit by elimination (card counting).
     for card in waste[:-1]:
         card["covered"] = True
+        x = card["x"]
+        gx0, gy0, gx1, gy1 = _P["waste_glyph_box"]
+        glyph = img[SLOT_Y + gy0:SLOT_Y + gy1, x + gx0:x + gx1]
+        glyph_color, glyph_confident = classify_suit_color(glyph)
+        card["glyph_color"] = glyph_color if glyph_confident else "?"
     board["waste"] = waste
 
     return board

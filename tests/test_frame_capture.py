@@ -168,3 +168,66 @@ def test_motion_box_locates_changed_region_and_trace_records_it():
     trace = buffer.trace_since(1.5)
     assert len(trace) == 1 and trace[0][2] == (x0, y0, x1, y1)
     assert buffer.trace_since(3.0) == []
+
+
+def test_time_gated_cosmetic_settle_waits_for_delay_then_skips_popup_and_sparkle():
+    from PIL import Image
+    a = Image.new("RGB", (720, 1600), (0, 90, 0))
+    popup = a.copy()
+    popup.paste((255, 255, 255), (320, 460, 380, 520))  # 60x60 popup
+
+    now = time.monotonic()
+    buf = FrameBuffer(
+        tolerance=0.0005,
+        popup_delay_s=0.42,
+        popup_tolerance=0.0065,
+        popup_max_box=(104, 104),
+        sparkle_bounds=(415, 475, 0.015),
+    )
+    buf.publish(a, now - 0.1, now - 0.05)
+    buf.publish(popup, now + 0.10, now + 0.12)
+    # Too early (< not_before + 0.42): must stay unsettled
+    assert buf.wait(not_before=now, timeout=0) is None
+
+    # After 0.42s delay, compact popup is accepted
+    buf.publish(popup, now + 0.45, time.monotonic())
+    assert buf.wait(not_before=now, timeout=0) is not None
+
+    # Foundation-only sparkle (x1 <= 415, y1 <= 475, motion <= 0.015) after delay is accepted
+    buf.publish(a, now + 0.455, time.monotonic())
+    sparkle = a.copy()
+    sparkle.paste((255, 255, 255), (100, 305, 200, 405))  # 100x100 inside foundation band (~0.0126)
+    buf.publish(sparkle, now + 0.46, time.monotonic())
+    assert buf.wait(not_before=now, after_sequence=4, timeout=0) is not None
+
+    # Card flip (h=135 > 104 in tableau) is NEVER skipped
+    buf.publish(a, now + 0.465, time.monotonic())
+    card_flip = a.copy()
+    card_flip.paste((255, 255, 255), (320, 510, 390, 645))
+    buf.publish(card_flip, now + 0.47, time.monotonic())
+    assert buf.wait(not_before=now, after_sequence=6, timeout=0) is None
+
+
+def test_save_stop_screens_skips_identical_breakdown_and_saves_differing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import solitaire_auto_bot as bot
+
+    monkeypatch.setattr(bot.time, "sleep", lambda _s: None)
+    base = frame(card_x=20)
+    same = frame(card_x=20)
+    changed = frame(card_x=220)
+
+    now = time.monotonic()
+    worker_same = SimpleNamespace(
+        buffer=SimpleNamespace(latest=SimpleNamespace(image=same, sequence=2, completed=now))
+    )
+    stop1, bd1 = bot.save_stop_screens(base, worker_same, frame_sequence=1, logs_dir=tmp_path)
+    assert stop1 is not None and stop1.exists()
+    assert bd1 is None
+
+    worker_diff = SimpleNamespace(
+        buffer=SimpleNamespace(latest=SimpleNamespace(image=changed, sequence=3, completed=now))
+    )
+    stop2, bd2 = bot.save_stop_screens(base, worker_diff, frame_sequence=1, logs_dir=tmp_path / "run2")
+    assert stop2 is not None and stop2.exists()
+    assert bd2 is not None and bd2.exists()

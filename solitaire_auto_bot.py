@@ -220,7 +220,8 @@ ENDGAME_DOCK_AFTER_CYCLES = 8
 
 # Waste fan geometry, measured from live reads (Galaxy A21, 720x1600): the
 # three fanned slots sit at these left edges (+/- 5 px between frames).
-WASTE_FAN_X = (428, 472, 514)
+from game_profiles import P as _GAME
+WASTE_FAN_X = tuple(_GAME["waste_fan_x"])
 # Pause after a mid-batch stock tap so the draw animation lands before the
 # next gesture touches the waste. Far shorter than a full capture cycle.
 MID_BATCH_DRAW_SETTLE_SECONDS = 0.22
@@ -230,8 +231,8 @@ def next_fan_count(fan_count, move, after):
     """How many waste cards are fanned (visible) after `move`.
 
     `after` is the solver State once the move is applied. A draw fans the
-    cards it turned up; a waste play uncovers the next fanned card; once a
-    draw's fan is used up the game shows the single card beneath it.
+    cards it turned up; a waste play makes the game re-fan the last
+    min(3, waste size) cards.
     """
     kind = move[0]
     if kind == "draw":
@@ -239,10 +240,13 @@ def next_fan_count(fan_count, move, after):
     if kind == "redeal":
         return 0
     if kind in ("waste_to_found", "waste_to_col"):
-        fan_count -= 1
-        if fan_count <= 0 and after.waste:
-            fan_count = 1
-        return max(0, fan_count)
+        # The game re-fans after every waste play: it always shows the last
+        # min(3, waste size) cards, pulling older cards back into view, so
+        # the playable card returns to the rightmost fan slot. (Live,
+        # 2026-12-06: assuming the fan just shrank made the bot tap a third
+        # chained waste card at x=475 where it no longer was; the next read
+        # showed it re-fanned at the right-hand slot.)
+        return min(3, len(after.waste))
     return fan_count
 
 
@@ -275,8 +279,15 @@ def foundation_card_below(card):
 # ==============================================================================
 # 3. MOVE TRANSLATION TO PHYSICAL GESTURES
 # ==============================================================================
+def scaled_swipe_ms(x1, y1, x2, y2, min_ms, max_ms):
+    """Scale competitive swipe duration by drag distance."""
+    dist = math.hypot(x2 - x1, y2 - y1)
+    t = max(0.0, min(1.0, (dist - 100.0) / 480.0))
+    return int(round(min_ms + (max_ms - min_ms) * t))
+
+
 def execute_move(board, move, sim_mode=False, event_logger=None,
-                 swipe_duration_ms=None, swipe_jitter=None):
+                 swipe_duration_ms=None, swipe_jitter=None, scale_swipe=False):
     """
     Translates a solver move into coordinates and triggers the swipe/tap.
     """
@@ -423,6 +434,13 @@ def execute_move(board, move, sim_mode=False, event_logger=None,
             else:
                 bridge.tap(x1, y1)
         else:
+            if (swipe_duration_ms is None and scale_swipe
+                    and _GAME.get("swipe_ms_min") is not None
+                    and _GAME.get("swipe_ms_max") is not None):
+                swipe_duration_ms = scaled_swipe_ms(
+                    x1, y1, x2, y2,
+                    _GAME["swipe_ms_min"], _GAME["swipe_ms_max"],
+                )
             run_note = f" (+{move[4] - 1} card(s) under it)" if kind == "col_to_col" and move[4] > 1 else ""
             print(
                 f"[*] Action: Move {kind.replace('_', ' ')}: {card}{run_note} "
@@ -589,6 +607,51 @@ def count_unresolved_cards(board):
     return unresolved
 
 
+def _images_differ(img_a, img_b, threshold=0.002):
+    """True when two PIL images differ meaningfully beyond minor clock jitter."""
+    if img_a is None or img_b is None:
+        return False
+    if img_a.size != img_b.size:
+        return True
+    arr_a = np.asarray(img_a.convert("RGB"))[::4, ::4].astype(np.int16)
+    arr_b = np.asarray(img_b.convert("RGB"))[::4, ::4].astype(np.int16)
+    changed = np.max(np.abs(arr_a - arr_b), axis=2) > 24
+    return float(changed.mean()) > threshold
+
+
+def save_stop_screens(img, capture_worker, frame_sequence, logs_dir=Path("logs")):
+    """Save the end-of-round screen and, if it transitions, the score breakdown."""
+    if img is None:
+        return None, None
+    stop_shot = Path(logs_dir) / datetime.now().strftime("results_%Y%m%d_%H%M%S.png")
+    try:
+        stop_shot.parent.mkdir(parents=True, exist_ok=True)
+        img.save(stop_shot)
+        print(f"[*] Saved the final screen to {stop_shot}")
+    except Exception as exc:
+        print(f"[Warn] Could not save the final screen: {exc}")
+        return None, None
+
+    # The score breakdown appears a few seconds after the "Well Done!" banner;
+    # save it only when a newer, fresh frame actually differs from stop_shot.
+    breakdown_shot = None
+    if capture_worker is not None:
+        time.sleep(4.0)
+        latest = capture_worker.buffer.latest
+        if (latest is not None and latest.image is not None
+                and latest.sequence > frame_sequence
+                and time.monotonic() - latest.completed <= 5.0
+                and _images_differ(img, latest.image)):
+            breakdown_shot = stop_shot.with_name(stop_shot.stem + "_breakdown.png")
+            try:
+                latest.image.save(breakdown_shot)
+                print(f"[*] Saved the score screen to {breakdown_shot}")
+            except Exception as exc:
+                breakdown_shot = None
+                print(f"[Warn] Could not save the score screen: {exc}")
+    return stop_shot, breakdown_shot
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Automated Solitaire Stash Bot")
     parser.add_argument(
@@ -638,6 +701,12 @@ def parse_args(argv=None):
         help="Restore human-like coordinate jitter, 720-860ms drags, and a "
              "0.9-1.5s randomized pause after every gesture. Much slower; use "
              "only when mimicking a human cadence matters more than speed.",
+    )
+    parser.add_argument(
+        "--no-waste-counting",
+        action="store_true",
+        help="Do not identify half-hidden waste cards by card counting "
+             "(treat them as unknown, the pre-2026-12-06 behaviour).",
     )
     parser.add_argument(
         "--no-foundation-pulldown",
@@ -698,10 +767,8 @@ def parse_args(argv=None):
         "--gesture-delay",
         type=float,
         default=None,
-        help="Settle pause in seconds after each tap/swipe. Default 0 (no pause). "
-             "Raise only if batched column swipes are seen snapping back before the "
-             "next gesture fires; a small value (e.g. 0.15) usually suffices since the "
-             "drag itself has already completed when this pause begins.",
+        help="Settle pause in seconds after each tap/swipe. Default: 0.12. "
+             "Lower only if re-verified live.",
     )
     parser.add_argument(
         "--solver",
@@ -812,6 +879,9 @@ def main():
 
     # Enabling logcat also enables a structured session log unless the user
     # already supplied an explicit JSONL path.
+    if args.no_waste_counting:
+        import solver_state
+        solver_state.COUNT_COVERED_WASTE = False
     session_log_path = Path(args.log_file) if args.log_file else None
     if args.calibrate_swipes and session_log_path is None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -927,6 +997,7 @@ def main():
     previous_issue_signature = None
     nongameplay_frames = 0
     nongameplay_reason = None
+    last_nongameplay_img = None
     # A post-game screen often keeps animating, so no settled frame ever
     # arrives and each wait times out (4s). Live 2026-10-10 one session sat
     # through 68 such timeouts (~4.5 min) after the round ended.
@@ -937,10 +1008,22 @@ def main():
 
     try:
         if not sim_mode:
-            capture_source = (VideoScreenrecordCapture(bridge._adb_prefix())
-                              if bridge.RUN_MODE in ("PC_ADB", "LOCAL_LADB")
-                              else bridge.screenshot)
-            capture_worker = BackgroundCapture(capture_source).start()
+            capture_source = (
+                VideoScreenrecordCapture(
+                    bridge._adb_prefix(),
+                    pipeline_margin=_GAME.get("capture_pipeline_margin"),
+                )
+                if bridge.RUN_MODE in ("PC_ADB", "LOCAL_LADB")
+                else bridge.screenshot
+            )
+            capture_worker = BackgroundCapture(
+                capture_source,
+                tolerance=_GAME.get("capture_tolerance", 0.0005),
+                popup_delay_s=_GAME.get("capture_popup_delay_s"),
+                popup_tolerance=_GAME.get("capture_popup_tolerance", 0.0),
+                popup_max_box=_GAME.get("capture_popup_max_box"),
+                sparkle_bounds=_GAME.get("capture_sparkle_bounds"),
+            ).start()
         if logcat_monitor is not None:
             if logcat_monitor.start():
                 logcat_started = True
@@ -1016,8 +1099,13 @@ def main():
                         if capture_failures_after_nongameplay >= 2:
                             print(f"[*] Stopping: {nongameplay_reason} (screen still animating). "
                                   "No further game inputs sent.")
+                            stop_shot, breakdown_shot = save_stop_screens(
+                                last_nongameplay_img, capture_worker, frame_sequence,
+                            )
                             log_event("session_screen_stop", reason=nongameplay_reason,
-                                      capture_failures=capture_failures_after_nongameplay)
+                                      capture_failures=capture_failures_after_nongameplay,
+                                      screen=str(stop_shot) if stop_shot else None,
+                                      breakdown=str(breakdown_shot) if breakdown_shot else None)
                             break
                     time.sleep(0.15)
                     continue
@@ -1029,36 +1117,14 @@ def main():
                 if reason:
                     nongameplay_frames += 1
                     nongameplay_reason = reason
+                    last_nongameplay_img = img
                     log_event("nongameplay_screen", cycle=cycle_number, reason=reason,
                               consecutive=nongameplay_frames)
                     if nongameplay_frames >= 3:
                         print(f"[*] Stopping: {reason}. No further game inputs sent.")
-                        # Keep the screen we stopped on (usually the results /
-                        # score breakdown) so placement can be diagnosed.
-                        stop_shot = Path("logs") / datetime.now().strftime(
-                            "results_%Y%m%d_%H%M%S.png")
-                        try:
-                            stop_shot.parent.mkdir(exist_ok=True)
-                            img.save(stop_shot)
-                            print(f"[*] Saved the final screen to {stop_shot}")
-                        except Exception as exc:
-                            stop_shot = None
-                            print(f"[Warn] Could not save the final screen: {exc}")
-                        # The score breakdown appears a few seconds after the
-                        # "Well Done!" banner; save that too when it differs.
-                        breakdown_shot = None
-                        if stop_shot is not None and capture_worker is not None:
-                            time.sleep(4.0)
-                            latest = capture_worker.buffer.latest
-                            if latest is not None and latest.image is not None:
-                                breakdown_shot = stop_shot.with_name(
-                                    stop_shot.stem + "_breakdown.png")
-                                try:
-                                    latest.image.save(breakdown_shot)
-                                    print(f"[*] Saved the score screen to {breakdown_shot}")
-                                except Exception as exc:
-                                    breakdown_shot = None
-                                    print(f"[Warn] Could not save the score screen: {exc}")
+                        stop_shot, breakdown_shot = save_stop_screens(
+                            img, capture_worker, frame_sequence,
+                        )
                         log_event("session_screen_stop", reason=reason,
                                   screen=str(stop_shot) if stop_shot else None,
                                   breakdown=str(breakdown_shot) if breakdown_shot else None)
@@ -1066,6 +1132,7 @@ def main():
                     time.sleep(.15)
                     continue
                 nongameplay_frames = 0
+                last_nongameplay_img = None
 
             print("[*] Analyzing board state...")
             board_started = time.perf_counter()
@@ -1163,7 +1230,10 @@ def main():
                 consecutive_unreliable_frames = 0
             previous_issue_signature = issue_signature
 
-            stock_impossible = stock_remaining < 0 or stock_remaining > STOCK_TOTAL
+            raw_stock_remaining = state.get("raw_stock_remaining", stock_remaining)
+            stock_impossible = bool(
+                state.get("stock_impossible", stock_remaining < 0 or stock_remaining > STOCK_TOTAL)
+            )
             consecutive_impossible_frames = \
                 consecutive_impossible_frames + 1 if stock_impossible else 0
             if not sim_mode and (
@@ -1171,13 +1241,14 @@ def main():
             ):
                 consecutive_unreliable_frames += 1
                 print(f"[Warn] Unreliable board read "
-                      f"(stock_remaining={stock_remaining}); "
+                      f"(stock_remaining={raw_stock_remaining}); "
                       f"discarding this cycle and re-reading.")
                 log_event(
                     "board_read_unreliable",
                     cycle=cycle_number,
                     issues=issues,
                     stock_remaining=stock_remaining,
+                    raw_stock_remaining=raw_stock_remaining,
                     stock_impossible=stock_impossible,
                     consecutive=consecutive_unreliable_frames,
                 )
@@ -1451,6 +1522,7 @@ def main():
                             board, move, sim_mode=sim_mode, event_logger=log_event,
                             swipe_duration_ms=calibration_duration,
                             swipe_jitter=False if calibration_duration is not None else None,
+                            scale_swipe=(args.swipe_ms is None and not args.human and not args.calibrate_swipes),
                         )
                         if ok and calibration_duration is not None:
                             previous_calibration_attempt = {
@@ -1533,6 +1605,7 @@ def main():
                         move,
                         sim_mode=sim_mode,
                         event_logger=log_event,
+                        scale_swipe=(args.swipe_ms is None and not args.human),
                     )
                     if ok:
                         stock_history.record_move(move)
@@ -1651,6 +1724,7 @@ def main():
                             move,
                             sim_mode=sim_mode,
                             event_logger=log_event,
+                            scale_swipe=(args.swipe_ms is None and not args.human),
                         )
                         if ok:
                             stock_history.record_move(move)

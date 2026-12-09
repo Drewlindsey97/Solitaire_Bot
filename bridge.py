@@ -43,18 +43,9 @@ SWIPE_JITTER_RADIUS = 15
 #    multi-card runs. Earlier failures attributed to a ~700ms fling threshold
 #    were therefore alignment/state failures, not a demonstrated speed limit.
 #
-# 2. Inter-gesture PAUSE (POST_TAP_S / POST_SWIPE_S): a blind sleep AFTER
-#    the gesture's own blocking input event has already completed. This was
-#    a "human-like" affectation (0.9-1.5s), not a correctness requirement:
-#    the drag has physically finished by the time `input swipe` returns, and
-#    every cycle re-reads the real board, so a stale/interrupted move is
-#    caught by feedback rather than prevented by waiting. Competitive play
-#    keeps it at zero - the dominant per-move cost was this dead time.
-#    Foundation plays are taps to independent piles and need no settle at
-#    all; a small POST_SWIPE_S can be dialed in only if batched column
-#    swipes are seen snapping back before the next gesture (set via
-#    --gesture-delay). HUMAN_PACING restores the old randomized profile for
-#    stealth runs (see --human).
+# 2. Inter-gesture PAUSE (POST_TAP_S / POST_SWIPE_S): a settle sleep AFTER
+#    the gesture's own blocking input event finishes (0.12s calibrated default).
+#    HUMAN_PACING restores the old 0.9-1.5s randomized profile for stealth runs.
 # Competitive mode uses fixed timing and exact coordinates. Human mode opts
 # back into randomized duration and coordinate jitter.
 # 200 ms (2026-12-06): 180 ms occasionally registered as a flick on the A21
@@ -497,9 +488,6 @@ def tap(x, y):
             # In Android shell, executing a short swipe on the same coordinate acts as a tap with custom duration
             run_shell_input(f"input swipe {target_x} {target_y} {target_x} {target_y} {hold_duration_ms}")
 
-    # No blind pause on the competitive path: a foundation tap flies to an
-    # independent pile and the next cycle re-reads the real board. The old
-    # 0.9-1.5s human pause was dead time (HUMAN_PACING restores it).
     if HUMAN_PACING:
         wait_human_delay()
     elif POST_TAP_S > 0:
@@ -545,9 +533,6 @@ def swipe(x1, y1, x2, y2, duration_ms=None, jitter=None):
             print(f"Swipe from ({jx1}, {jy1}) to ({jx2}, {jy2}) via shell ({RUN_MODE}) over {duration_ms}ms")
             run_shell_input(f"input swipe {jx1} {jy1} {jx2} {jy2} {duration_ms}")
 
-    # The drag has physically completed by the time input swipe returns.
-    # Competitive default adds no settle; dial POST_SWIPE_S up (--gesture-delay)
-    # only if batched column swipes are seen snapping back mid-animation.
     if HUMAN_PACING:
         wait_human_delay()
     elif POST_SWIPE_S > 0:

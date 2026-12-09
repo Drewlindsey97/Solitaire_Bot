@@ -58,3 +58,44 @@ def test_bridge_uses_fast_touch_and_falls_back_on_failure(monkeypatch):
     bridge.tap(10, 20)
     assert shell == ["input swipe 10 20 10 20 50"]
     assert bridge._fast_touch is None
+
+
+def test_scrcpy_swipe_holds_briefly_at_target_before_up(monkeypatch):
+    events = []
+    touch = st.ScrcpyTouch()
+    monkeypatch.setattr(touch, "_send", lambda action, x, y, pressure=1.0: events.append((action, round(x), round(y), pressure)))
+    monkeypatch.setattr(st.time, "sleep", lambda s: events.append(("sleep", round(s, 4))))
+
+    touch.swipe(100, 200, 300, 200, duration_ms=20)
+
+    assert events[0][0] == st.ACTION_DOWN
+    assert events[-1] == (st.ACTION_UP, 300, 200, 0.0)
+    assert events[-2] == ("sleep", st.END_HOLD_S)
+    assert events[-3][:3] == (st.ACTION_MOVE, 300, 200)
+
+
+def test_scrcpy_instances_get_distinct_scids():
+    a = st.ScrcpyTouch()
+    b = st.ScrcpyTouch()
+    assert a._scid != b._scid
+    assert len(a._scid) == 8
+
+
+def test_scrcpy_start_fails_fast_when_adb_forward_fails(monkeypatch, tmp_path):
+    import subprocess
+    jar = tmp_path / "scrcpy.jar"
+    jar.write_bytes(b"jar")
+    monkeypatch.setattr(st, "_JAR", str(jar))
+    touch = st.ScrcpyTouch()
+
+    def fake_run(args):
+        if args[0] == "push":
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        return subprocess.CompletedProcess(args, 1, b"", b"address already in use")
+
+    monkeypatch.setattr(touch, "_run", fake_run)
+    try:
+        touch.start()
+        assert False, "expected ScrcpyTouchError"
+    except st.ScrcpyTouchError as exc:
+        assert "adb forward failed" in str(exc)

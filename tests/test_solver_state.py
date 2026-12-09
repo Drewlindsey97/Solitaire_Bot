@@ -60,3 +60,19 @@ class SolverStateTests(unittest.TestCase):
         state = build_solver_state({"col0": cards})
         self.assertEqual(state["cols"][0], [("K", "H"), ("Q", "S"), ("J", "H")])
         self.assertEqual(state["truncated_columns"], [])
+
+    def test_impossible_stock_is_flagged_even_though_count_is_clamped(self):
+        empty_state = build_solver_state({}, stock_total=24)
+        self.assertEqual(empty_state["stock_remaining"], 24)
+        self.assertEqual(empty_state["raw_stock_remaining"], 52)
+        self.assertTrue(empty_state["stock_impossible"])
+
+        over_cards = [card("K", "H"), card("Q", "S"), card("J", "H"), card("10", "S"),
+                      card("9", "H"), card("8", "S"), card("7", "H"), card("6", "S"),
+                      card("5", "H"), card("4", "S"), card("3", "H"), card("2", "S"),
+                      card("A", "H")]
+        col_over = [dict(rank="?", suit="?", color="?", score=0.0)] * 45 + over_cards
+        over_state = build_solver_state({"col0": col_over}, stock_total=24)
+        self.assertEqual(over_state["stock_remaining"], 0)
+        self.assertLess(over_state["raw_stock_remaining"], 0)
+        self.assertTrue(over_state["stock_impossible"])

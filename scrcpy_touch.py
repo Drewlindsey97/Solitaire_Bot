@@ -20,12 +20,16 @@ Control message (scrcpy v5.0.1 ControlMessageReader, big-endian, 32 bytes):
 With video disabled the server injects the raw x/y on display 0.
 """
 
+import collections
+import itertools
 import os
 import socket
 import struct
 import subprocess
 import threading
 import time
+
+_INSTANCE_SEQ = itertools.count(1)
 
 VERSION = "5.0.1"
 _JAR = os.environ.get(
@@ -39,6 +43,7 @@ TYPE_INJECT_TOUCH = 2
 ACTION_DOWN, ACTION_UP, ACTION_MOVE = 0, 1, 2
 POINTER_ID_FINGER = -2          # scrcpy's POINTER_ID_GENERIC_FINGER
 MOVE_INTERVAL_S = 0.010         # one MOVE per 10 ms during a swipe
+END_HOLD_S = 0.018              # brief settle at target before finger lift
 
 
 class ScrcpyTouchError(RuntimeError):
@@ -69,13 +74,30 @@ class ScrcpyTouch:
         self._adb = list(adb_prefix) if adb_prefix else ["adb"]
         self._port = int(local_port)
         self.width, self.height = width, height
-        self._scid = "%08x" % (os.getpid() & 0x7FFFFFFF)
+        seq = next(_INSTANCE_SEQ)
+        self._scid = "%08x" % (((os.getpid() & 0xFFFF) << 15) | (seq & 0x7FFF))
         self._proc = None
         self._sock = None
+        self._stderr_tail = collections.deque(maxlen=32)
+        self._stderr_thread = None
         self._lock = threading.Lock()
 
     def _run(self, args):
         return subprocess.run(self._adb + args, capture_output=True)
+
+    def _drain_stderr(self, pipe):
+        try:
+            for line in iter(pipe.readline, b""):
+                text = line.decode(errors="replace").strip()
+                if text:
+                    self._stderr_tail.append(text)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
 
     def start(self, timeout=10.0):
         if not os.path.exists(_JAR):
@@ -85,7 +107,11 @@ class ScrcpyTouch:
             raise ScrcpyTouchError("adb push failed: "
                                    + pushed.stderr.decode(errors="replace").strip())
         socket_name = f"scrcpy_{self._scid}"
-        self._run(["forward", f"tcp:{self._port}", f"localabstract:{socket_name}"])
+        fwd = self._run(["forward", f"tcp:{self._port}", f"localabstract:{socket_name}"])
+        if fwd.returncode != 0:
+            raise ScrcpyTouchError("adb forward failed: "
+                                   + fwd.stderr.decode(errors="replace").strip())
+        self._stderr_tail.clear()
         self._proc = subprocess.Popen(
             self._adb + ["shell", f"CLASSPATH={_REMOTE_JAR}", "app_process", "/",
                          "com.genymobile.scrcpy.Server", VERSION,
@@ -96,19 +122,26 @@ class ScrcpyTouch:
                          "power_on=false", "cleanup=true"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
+        # Drain stderr continuously so a long-lived server can never block on a full pipe.
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self._proc.stderr,),
+            name="scrcpy-stderr", daemon=True,
+        )
+        self._stderr_thread.start()
         # adb forward accepts a TCP connection before the server listens and
         # then drops it, so retry until the server's dummy byte arrives.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
-                err = self._proc.stderr.read().decode(errors="replace").strip()
+                self._stderr_thread.join(timeout=0.5)
+                err = "; ".join(self._stderr_tail)
                 self.stop()
                 raise ScrcpyTouchError(f"scrcpy server exited: {err}")
             try:
                 sock = socket.create_connection(("127.0.0.1", self._port), timeout=1.0)
                 sock.settimeout(1.0)
                 if sock.recv(1) == b"\x00":
-                    sock.settimeout(None)
+                    sock.settimeout(5.0)
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     self._sock = sock
                     return self
@@ -143,6 +176,8 @@ class ScrcpyTouch:
                 if remaining > 0:
                     time.sleep(remaining)
                 self._send(ACTION_MOVE, x, y)
+            if END_HOLD_S > 0:
+                time.sleep(END_HOLD_S)
             self._send(ACTION_UP, x2, y2, pressure=0.0)
 
     def is_alive(self):
